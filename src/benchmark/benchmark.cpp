@@ -38,7 +38,7 @@ struct Options {
     std::string mode = "demo", suite = "existing", output, inputs;
     double resolution = .05, timeLimit = 10., maxSpeed = 3., maxAcc = 1.;
     double corridorRange = 2.5, corridorShrink = 0., simplifyThreshold = .1;
-    int count = 1000, maxIterations = 6, order = 6, maxDerivative = 3;
+    int count = 1000, maxIterations = 6, order = 6, maxDerivative = 3, slowImages = 5;
     uint32_t seed = static_cast<uint32_t>(std::time(nullptr));
     std::set<int> ids;
 };
@@ -64,6 +64,10 @@ struct Record {
 double milliseconds(Clock::time_point begin) {
     return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
 }
+double planningMilliseconds(Clock::time_point begin, const Record& record) {
+    const auto initialization=record.timings.find("initialize_ms");
+    return std::max(0.,milliseconds(begin)-(initialization==record.timings.end()?0.:initialization->second));
+}
 template<class F> void measure(Record& r, const std::string& name, F f) {
     auto begin = Clock::now();
     try { f(); } catch (...) { r.timings[name] = milliseconds(begin); throw; }
@@ -88,7 +92,7 @@ cv::FileStorage writer(const std::string& path) {
     return fs;
 }
 void writeConfig(cv::FileStorage& fs, const Options& o) {
-    fs << "schema_version" << 1 << "algorithm_revision" << 1 << "map" << o.map
+    fs << "schema_version" << 1 << "algorithm_revision" << 1 << "timing_version" << 2 << "map" << o.map
        << "seed" << std::to_string(o.seed) << "count" << o.count << "suite" << o.suite
        << "resolution" << o.resolution << "time_limit" << o.timeLimit
        << "max_iterations" << o.maxIterations << "max_speed" << o.maxSpeed
@@ -290,7 +294,7 @@ Record execute(const Case& c, const Options& o, const cv::Mat& map) {
                 measure(r,"search_ms",[&] { r.front = astar->search(c.start,c.end); });
                 r.frontendSuccess = r.front.size()>=2 && (r.front.back()-c.end).norm()<=.1f;
                 if(!r.frontendSuccess) {
-                    r.reason = "frontend_failure"; r.total=milliseconds(begin); return r;
+                    r.reason = "frontend_failure"; r.total=planningMilliseconds(begin,r); return r;
                 }
                 measure(r,"simplify_ms",[&] {
                     r.front=astar->simplifyPath(r.front,o.simplifyThreshold);
@@ -337,7 +341,7 @@ Record execute(const Case& c, const Options& o, const cv::Mat& map) {
     } catch(const std::exception& e) {
         r.reason = std::string("exception:")+e.what();
     }
-    r.total=milliseconds(begin);
+    r.total=planningMilliseconds(begin,r);
     return r;
 }
 void writePoints(cv::FileStorage& fs, const std::string& name, const std::vector<Point>& points) {
@@ -345,9 +349,8 @@ void writePoints(cv::FileStorage& fs, const std::string& name, const std::vector
     for(const auto& p : points) fs << "{" << "x" << static_cast<double>(p.x()) << "y" << static_cast<double>(p.y()) << "}";
     fs << "]";
 }
-void saveRecord(const std::string& directory, const Record& r) {
-    const auto path=directory+"/cases/"+std::to_string(r.input.id)+".json";
-    auto fs=writer(path+".tmp");
+void saveRecord(std::ostream& out, const Record& r) {
+    cv::FileStorage fs("", cv::FileStorage::WRITE | cv::FileStorage::MEMORY | cv::FileStorage::FORMAT_JSON);
     fs << "case_id" << r.input.id << "group" << r.input.group << "backend" << r.input.backend
        << "passed" << static_cast<int>(r.passed) << "reason" << r.reason << "total_ms" << r.total
        << "frontend_success" << static_cast<int>(r.frontendSuccess)
@@ -369,11 +372,17 @@ void saveRecord(const std::string& directory, const Record& r) {
     for(size_t i=0;i<r.velocity.size();++i) fs << "{" << "vx" << r.velocity[i].x() << "vy" << r.velocity[i].y()
         << "ax" << r.acceleration[i].x() << "ay" << r.acceleration[i].y() << "t" << r.trajectoryTime[i] << "}";
     fs << "]";
-    fs.release();
-    if(std::rename((path+".tmp").c_str(),path.c_str())!=0)
-        throw std::runtime_error("Cannot finalize case record: "+path);
+    const auto json=fs.releaseAndGetString();
+    bool inString=false,escaped=false;
+    for(char character:json) {
+        if(inString || (character!=' ' && character!='\t' && character!='\r' && character!='\n')) out.put(character);
+        if(escaped) escaped=false;
+        else if(inString && character=='\\') escaped=true;
+        else if(character=='"') inString=!inString;
+    }
+    out<<'\n'<<std::flush;
 }
-bool display(const Record& r, const Options& o, const cv::Mat& map) {
+cv::Mat render(const Record& r, const Options& o, const cv::Mat& map) {
     cv::Mat image; cv::cvtColor(map,image,cv::COLOR_GRAY2BGR);
     auto pixel=[&](const Point& p){return cv::Point(cvRound(p.x()/o.resolution),cvRound(p.y()/o.resolution));};
     auto line=[&](const std::vector<Point>& points,cv::Scalar color) {
@@ -388,14 +397,55 @@ bool display(const Record& r, const Options& o, const cv::Mat& map) {
     line(r.front,cv::Scalar(0,128,0)); line(r.path,cv::Scalar(0,0,192));
     for(const auto& item:r.input.items) if(item.useVxvy && item.vxvy.norm()>0)
         cv::arrowedLine(image,pixel(item.xy),pixel(item.xy+item.vxvy.normalized()),cv::Scalar(0,160,160),1,cv::LINE_AA);
-    for(size_t i=0;i<r.velocity.size();i+=100) if(r.velocity[i].norm()>1e-6)
+    for(size_t i=0;i<std::min(r.velocity.size(),r.path.size());i+=100) if(r.velocity[i].norm()>1e-6)
         cv::arrowedLine(image,pixel(r.path[i]),pixel(r.path[i]+(.5*r.velocity[i].normalized()).cast<float>()),cv::Scalar(0,160,160),1,cv::LINE_AA);
     cv::circle(image,pixel(r.input.start),3,cv::Scalar(0,200,0),-1);
     cv::circle(image,pixel(r.input.end),3,cv::Scalar(255,0,0),-1);
     const double scale=std::min(2.,std::min(1200./image.cols,800./image.rows));
     cv::resize(image,image,cv::Size(),scale,scale,cv::INTER_NEAREST);
-    cv::putText(image,"case "+std::to_string(r.input.id)+" "+r.reason+" "+std::to_string(r.total)+" ms",
+    cv::copyMakeBorder(image,image,50,26,0,std::max(0,640-image.cols),cv::BORDER_CONSTANT,cv::Scalar(255,255,255));
+    std::ostringstream label;
+    label<<"case "<<r.input.id<<" | "<<(r.passed?"PASS":"FAIL")<<" | "<<std::fixed<<std::setprecision(3)<<r.total<<" ms";
+    cv::putText(image,label.str(),
         cv::Point(8,20),cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,0,0),1,cv::LINE_AA);
+    cv::putText(image,r.reason,cv::Point(8,40),cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,0,0),1,cv::LINE_AA);
+    cv::putText(image,"Green: frontend / start | Red: trajectory | Blue: end / corridor",
+        cv::Point(8,image.rows-8),cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,0,0),1,cv::LINE_AA);
+    return image;
+}
+void saveSlowImage(const Record& record, const Options& options, const cv::Mat& map,
+                  std::vector<std::pair<double,int>>& slowest) {
+    if(options.output.empty() || options.slowImages==0) return;
+    auto hasPath=[](const std::vector<Point>& points) {
+        return std::count_if(points.begin(),points.end(),[](const Point& point){return point.allFinite();})>=2;
+    };
+    if(!hasPath(record.front) && !hasPath(record.path)) return;
+    auto candidates=slowest;
+    candidates.emplace_back(record.total,record.input.id);
+    std::sort(candidates.begin(),candidates.end(),[](const auto& left,const auto& right) {
+        return left.first!=right.first ? left.first>right.first : left.second<right.second;
+    });
+    if(candidates.size()>static_cast<size_t>(options.slowImages) && candidates.back().second==record.input.id) return;
+    const auto directory=options.output+(record.passed?"/slowest/success":"/slowest/failure");
+    mkdirs(directory);
+    const auto filename=directory+"/case_"+std::to_string(record.input.id)+".png";
+    const auto temporary=directory+"/case_"+std::to_string(record.input.id)+".tmp.png";
+    try {
+        if(!cv::imwrite(temporary,render(record,options,map))) throw std::runtime_error("Cannot encode image: "+filename);
+        if(std::rename(temporary.c_str(),filename.c_str())!=0) throw std::runtime_error("Cannot save image: "+filename);
+    } catch(...) {
+        std::remove(temporary.c_str());
+        throw;
+    }
+    if(candidates.size()>static_cast<size_t>(options.slowImages)) {
+        const auto removed=directory+"/case_"+std::to_string(candidates.back().second)+".png";
+        if(std::remove(removed.c_str())!=0) throw std::runtime_error("Cannot remove replaced image: "+removed);
+        candidates.pop_back();
+    }
+    slowest=std::move(candidates);
+}
+bool display(const Record& r, const Options& o, const cv::Mat& map) {
+    const auto image=render(r,o,map);
     cv::imshow("path",image);
     // GTK's WND_PROP_VISIBLE can return -1 even for an open window.
     while(true) {
@@ -424,10 +474,13 @@ void csvRecord(std::ostream& out,const Record& r) {
 void help() {
     std::cout<<"play [--mode demo|batch] [--map IMAGE] [--resolution M_PER_PIXEL]\n"
         "     [--suite existing|random] [--count 1000] [--seed UINT32]\n"
-        "     [--output DIRECTORY] [--inputs SAVED_INPUTS_JSON] [--case-id ID]\n"
+        "     [--output DIRECTORY] [--inputs SAVED_INPUTS_JSON] [--case-id ID] [--slow-images 5]\n"
         "     [--max-iterations 6] [--time-limit 10] [--max-speed 3] [--max-acc 1]\n"
         "     [--order 6] [--max-derivative 3] [--corridor-range 2.5]\n"
-        "No arguments: original interactive demos; Q/Esc quits. All times are ms.\n";
+        "No arguments: original interactive demos; Q/Esc quits. All times are ms.\n"
+        "New batch tests only support --suite random; --inputs preserves historical cases.\n"
+        "Total ms excludes initialization. With --output, save up to --slow-images N images per outcome\n"
+        "(success/failure, default 5 each); --slow-images 0 disables images.\n";
 }
 }
 int run(int argc,char** argv) {
@@ -455,6 +508,11 @@ int run(int argc,char** argv) {
             else if(key=="--output") o.output=value;
             else if(key=="--inputs") o.inputs=value;
             else if(key=="--count") o.count=std::stoi(value);
+            else if(key=="--slow-images") {
+                if(value.empty() || value.find_first_not_of("0123456789")!=std::string::npos)
+                    throw std::runtime_error("--slow-images must be a nonnegative integer");
+                o.slowImages=std::stoi(value);
+            }
             else if(key=="--seed") {
                 if(value.empty() || value.front()=='-' || value.find_first_not_of("0123456789")!=std::string::npos || std::stoull(value)>UINT32_MAX)
                     throw std::runtime_error("Seed must be a uint32");
@@ -473,7 +531,11 @@ int run(int argc,char** argv) {
             else if(key=="--corridor-range") o.corridorRange=std::stod(value);
             else throw std::runtime_error("Unknown argument: "+key);
         }
-        if(explicitMap && !explicitSuite && o.inputs.empty()) o.suite="random";
+        if(o.inputs.empty()) {
+            if(!explicitSuite && (explicitMap || o.mode=="batch")) o.suite="random";
+            if(o.mode=="batch" && o.suite=="existing")
+                throw std::runtime_error("Batch pressure tests only support --suite random; use --mode demo --suite existing for fixed demos");
+        }
         auto positive=[](double v){return std::isfinite(v)&&v>0;};
         if((o.mode!="demo"&&o.mode!="batch") || (o.suite!="existing"&&o.suite!="random") ||
            o.count<0 || !positive(o.resolution) || !positive(o.timeLimit) || !positive(o.maxSpeed) || !positive(o.maxAcc) ||
@@ -493,23 +555,35 @@ int run(int argc,char** argv) {
         }
         for(int id:o.ids) if(!available.count(id)) throw std::runtime_error("Unknown case ID: "+std::to_string(id));
         std::cout<<"seed="<<o.seed<<" map="<<o.map<<" size="<<map.cols<<'x'<<map.rows<<" resolution="<<o.resolution<<" suite="<<o.suite<<std::endl;
-        std::ofstream csv;
+        std::ofstream csv,records;
         if(!o.output.empty()) {
-            mkdirs(o.output+"/cases");
+            mkdirs(o.output);
             std::ifstream previous(o.output+"/inputs.json");
             if(previous.good()) throw std::runtime_error("Output already contains a run; choose a new directory");
             writeInputs(o.output+"/inputs.json",o,cases,map);
-            csv.open(o.output+"/results.csv"); if(!csv) throw std::runtime_error("Cannot write results.csv"); csvHeader(csv);
+            csv.exceptions(std::ios::failbit | std::ios::badbit);
+            records.exceptions(std::ios::failbit | std::ios::badbit);
+            csv.open(o.output+"/results.csv"); csvHeader(csv);
+            records.open(o.output+"/records.jsonl");
         }
         size_t completed=0,passed=0; bool stopped=false,exception=false;
-        std::map<std::string,std::vector<double>> timings;
+        std::map<bool,std::map<std::string,std::vector<double>>> timings;
+        std::map<bool,std::vector<std::pair<double,int>>> slowest;
+        std::map<bool,std::string> imageErrors;
         for(const auto& c:cases) {
             if(!o.ids.empty()&&!o.ids.count(c.id)) continue;
             Record r=execute(c,o,map); ++completed; passed+=r.passed;
             exception=exception || r.reason.find("exception:")==0;
-            for(const auto& t:r.timings) timings[t.first].push_back(t.second);
-            timings["total_ms"].push_back(r.total);
-            if(csv.is_open()) {saveRecord(o.output,r);csvRecord(csv,r);}
+            for(const auto& t:r.timings) timings[r.passed][t.first].push_back(t.second);
+            timings[r.passed]["total_ms"].push_back(r.total);
+            if(csv.is_open()) {saveRecord(records,r);csvRecord(csv,r);}
+            if(!imageErrors.count(r.passed)) {
+                try {saveSlowImage(r,o,map,slowest[r.passed]);}
+                catch(const std::exception& error) {
+                    imageErrors[r.passed]=error.what();
+                    std::cerr<<"benchmark image error: "<<error.what()<<std::endl;
+                }
+            }
             std::cout<<"case="<<c.id<<" group="<<c.group<<" backend="<<c.backend<<" passed="<<r.passed
                 <<" reason="<<r.reason<<" total_ms="<<r.total<<" iter="<<r.solve.iter
                 <<" collision_lines="<<r.collisions<<" collision_segments="<<r.solve.collisionSegments
@@ -519,13 +593,28 @@ int run(int argc,char** argv) {
         }
         if(o.mode=="demo") cv::destroyAllWindows();
         std::cout<<"completed="<<completed<<" pass="<<passed<<" fail="<<completed-passed<<" rate="<<(completed?100.*passed/completed:0)<<"%"<<std::endl;
-        for(const auto& t:timings) {
-            double sum=0;for(double value:t.second)sum+=value;
-            std::cout<<t.first<<" count="<<t.second.size()<<" sum="<<sum<<" mean="<<sum/t.second.size()
-                <<" max="<<*std::max_element(t.second.begin(),t.second.end())<<std::endl;
+        auto timingStages=stages;
+        timingStages.push_back("total_ms");
+        for(bool outcome:{true,false}) for(const auto& stage:timingStages) {
+            auto values=timings[outcome][stage];
+            std::sort(values.begin(),values.end());
+            double sum=0;for(double value:values)sum+=value;
+            std::cout<<"outcome="<<(outcome?"success":"failure")<<" stage="<<stage<<" count="<<values.size();
+            if(values.empty()) std::cout<<" sum=- mean=- p95=- max=-";
+            else std::cout<<" sum="<<sum<<" mean="<<sum/values.size()
+                <<" p95="<<values[static_cast<size_t>(std::ceil(.95*values.size()))-1]<<" max="<<values.back();
+            std::cout<<std::endl;
         }
-        if(!o.output.empty()) {auto fs=writer(o.output+"/completion.json");fs<<"completed"<<static_cast<int>(completed)<<"stopped"<<static_cast<int>(stopped)<<"exception"<<static_cast<int>(exception);}
-        return exception?2:0;
+        if(!o.output.empty()) {
+            auto fs=writer(o.output+"/completion.json");
+            fs<<"completed"<<static_cast<int>(completed)<<"stopped"<<static_cast<int>(stopped)<<"exception"<<static_cast<int>(exception);
+            if(!imageErrors.empty()) {
+                std::string message;
+                for(const auto& error:imageErrors) message+=(error.first?"success: ":"failure: ")+error.second+"\n";
+                fs<<"image_error"<<message;
+            }
+        }
+        return exception || !imageErrors.empty()?2:0;
     } catch(const std::exception& e) {std::cerr<<"benchmark error: "<<e.what()<<std::endl;return 2;}
 }
 }

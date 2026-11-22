@@ -15,10 +15,17 @@ import platform
 import shutil
 import subprocess
 import sys
-import time
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("initialize_ms", "cost_map_ms", "search_ms", "simplify_ms", "optimize_ms", "validate_ms", "total_ms")
+STAGE_NAMES = dict(zip(STAGES, ("初始化", "代价地图", "路径搜索", "路径化简", "轨迹优化", "结果验证", "单例总耗时")))
+FAILURE_NAMES = {
+    "frontend_failure": "前端未找到路径", "iteration_limit": "迭代次数达到上限",
+    "time_limit": "计算时间达到上限", "backend_failure": "轨迹优化失败",
+    "sampling_failure": "轨迹采样失败", "input_invalid": "输入无效",
+    "validation_failure": "结果验证失败", "exception": "程序异常",
+}
 
 
 def write_json(path, data):
@@ -46,6 +53,12 @@ def seed_value(value):
     if not 0 <= number <= 0xFFFFFFFF:
         raise argparse.ArgumentTypeError("must be between 0 and 4294967295")
     return number
+
+
+def random_suite(value):
+    if value != "random":
+        raise argparse.ArgumentTypeError("压力测试只支持 --suite random；固定示例请使用手动演示：./build/play --suite existing")
+    return value
 
 
 def digest(path):
@@ -79,6 +92,112 @@ def read_rows(directory):
         return rows
 
 
+def read_records(directory, case_ids=None):
+    manifest_path = directory / "manifest.json"
+    version = read_json(manifest_path).get("format_version", 1) if manifest_path.exists() else 1
+    if version not in (1, 2):
+        raise ValueError(f"Unsupported result format version: {version}")
+    records, seen = {}, set()
+
+    def collect(record, expected_id=None):
+        if not isinstance(record, dict):
+            raise ValueError("Saved record must be a JSON object")
+        case_id = record.get("case_id")
+        if type(case_id) is not int or case_id <= 0 or (expected_id is not None and case_id != expected_id):
+            raise ValueError(f"Invalid saved case ID: {case_id}")
+        if case_id in seen:
+            raise ValueError(f"Duplicate saved case ID: {case_id}")
+        seen.add(case_id)
+        if any(not isinstance(record.get(field), list) for field in ("front", "path", "corridors", "motion")):
+            raise ValueError(f"Case {case_id} has invalid trajectory data")
+        if case_ids is None or case_id in case_ids:
+            records[case_id] = record
+
+    if version == 2:
+        path = directory / "records.jsonl"
+        if not path.is_file():
+            raise ValueError("Missing records.jsonl")
+        with path.open("rb") as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    if not line.endswith(b"\n"):
+                        break
+                    raise ValueError(f"Invalid records.jsonl line {line_number}: {error}") from error
+                collect(record)
+    else:
+        for path in (directory / "cases").glob("*.json"):
+            collect(read_json(path), int(path.stem))
+    if case_ids is not None:
+        missing = case_ids - records.keys()
+        if missing:
+            raise ValueError(f"Cases have no saved result: {sorted(missing)} (run may be incomplete)")
+    return records
+
+
+def validate_records(directory, rows):
+    case_ids = {int(row["case_id"]) for row in rows}
+    if len(case_ids) != len(rows):
+        raise ValueError("Duplicate case IDs in results.csv")
+    if not rows and not (directory / "records.jsonl").exists() and not (directory / "cases").exists():
+        return {}
+    records = read_records(directory, case_ids)
+    for row in rows:
+        record = records[int(row["case_id"])]
+        for field in ("group", "backend", "passed", "reason"):
+            if str(record.get(field)) != row[field]:
+                raise ValueError(f"Case {row['case_id']} disagrees with results.csv: {field}")
+    return records
+
+
+def slow_image_cases(rows, records, count, passed=None):
+    def has_path(record):
+        return any(sum(math.isfinite(point["x"]) and math.isfinite(point["y"]) for point in record[field]) >= 2
+                   for field in ("front", "path"))
+    return sorted((row for row in rows if (passed is None or row["passed"] == str(int(passed)))
+                   and has_path(records[int(row["case_id"])])),
+                  key=lambda row: (-float(row["total_ms"]), int(row["case_id"])))[:count]
+
+
+def summarize_images(directory, manifest, rows, records, finalize):
+    if "slow_image_count" not in manifest:
+        return
+    grouped = manifest.get("image_selection_version", 1) == 2
+    groups = (True, False) if grouped else (None,)
+    candidates = [(passed, row) for passed in groups
+                  for row in slow_image_cases(rows, records, manifest["slow_image_count"], passed)]
+    def image_path(passed, row):
+        group = ("success/" if passed else "failure/") if grouped else ""
+        return f"slowest/{group}case_{row['case_id']}.png"
+    expected = {image_path(passed, row) for passed, row in candidates}
+    image_directory = directory / "slowest"
+    try:
+        if finalize and image_directory.is_dir():
+            for path in image_directory.rglob("case_*.png"):
+                if path.relative_to(directory).as_posix() not in expected:
+                    path.unlink()
+            for path in image_directory.rglob("*.tmp.png"):
+                path.unlink()
+        images = []
+        manifest["slow_images"] = images
+        ranks = {passed: 0 for passed in groups}
+        for passed, row in candidates:
+            relative = image_path(passed, row)
+            if (directory / relative).is_file():
+                ranks[passed] += 1
+                item = dict(rank=ranks[passed], case_id=int(row["case_id"]), total_ms=float(row["total_ms"]), path=relative)
+                if grouped:
+                    item["passed"] = passed
+                images.append(item)
+            elif manifest["status"] == "complete":
+                raise ValueError(f"Missing slow-case image: {relative}")
+    except (OSError, ValueError) as error:
+        manifest["image_error"] = str(error)
+    if manifest.get("image_error") and manifest["status"] == "complete":
+        manifest["status"] = "failed"
+
+
 def selected_cases(inputs, args, rows):
     cases = inputs["cases"]
     if args.failed_only:
@@ -93,105 +212,95 @@ def selected_cases(inputs, args, rows):
     return cases
 
 
-def summarize(directory, manifest):
+def summarize(directory, manifest, *, finalize_images=False):
     rows = read_rows(directory)
+    manifest.pop("report_error", None)
+    try:
+        if manifest["status"] in ("complete", "incomplete") and manifest.get("expected_cases", len(rows)) != len(rows):
+            raise ValueError("Completed case count disagrees with manifest.json")
+        records = validate_records(directory, rows)
+        summarize_images(directory, manifest, rows, records, finalize_images)
+    except (ValueError, OSError, KeyError) as error:
+        manifest["status"] = "incomplete"
+        manifest["report_error"] = str(error)
+    inputs = None
     inputs_path = directory / "inputs.json"
     if inputs_path.exists():
         inputs = read_json(inputs_path)
         manifest["seed"] = int(inputs["seed"])
         manifest["parameters"] = {k: v for k, v in inputs.items() if k != "cases"}
-        with (directory / "cases.csv").open("w", newline="", encoding="utf-8") as stream:
-            fields = ["case_id", "group", "backend", "start_x", "start_y", "end_x", "end_y", "world_start_x", "world_start_y", "world_end_x", "world_end_y"]
-            out = csv.DictWriter(stream, fields)
-            out.writeheader()
-            for case in inputs["cases"]:
-                flip = (inputs["height"] - 1) * inputs["resolution"]
-                out.writerow(dict(case_id=case["id"], group=case["group"], backend=case["backend"],
-                    start_x=case["start_x"], start_y=case["start_y"], end_x=case["end_x"], end_y=case["end_y"],
-                    world_start_x=case["start_x"], world_start_y=flip-case["start_y"],
-                    world_end_x=case["end_x"], world_end_y=flip-case["end_y"]))
-    groups = {"all": rows}
+        manifest["timing_version"] = inputs.get("timing_version", 1)
+    passed = sum(row["passed"] == "1" for row in rows)
+    rate = f"{100*passed/len(rows):.2f}%" if rows else "—"
+    planned = manifest.get("expected_cases", "未知")
+    if inputs is not None:
+        planned = len(manifest.get("requested_case_ids", inputs["cases"]))
+    mixed = any(row["group"] != "random" for row in rows)
+    if inputs is not None:
+        requested = set(manifest.get("requested_case_ids", [case["id"] for case in inputs["cases"]]))
+        mixed = mixed or any(case["group"] != "random" for case in inputs["cases"] if case["id"] in requested)
+    report = ["# 测试报告", "", "## 测试概况", "",
+        "测试内容：历史混合测试，包含非随机示例。" if mixed else "测试内容：随机起终点规划。",
+        f"运行状态：{manifest['status']}；地图：{manifest.get('original_map', 'map.png')}；种子：{manifest.get('seed', '未知')}。", "",
+        "| 计划数量 | 完成数量 | 成功数 | 失败数 | 成功率 |", "| ---: | ---: | ---: | ---: | ---: |",
+        f"| {planned} | {len(rows)} | {passed} | {len(rows)-passed} | {rate} |", "",
+        "单位为 ms，成功与失败分别统计；未执行阶段不按零耗时计入统计。",
+        "单例总耗时已扣除初始化耗时；初始化仍单独记录。" if manifest.get("timing_version", 1) == 2
+        else "历史计时口径：单例总耗时包含初始化，保留原始数值。",
+        "总耗时不含读图、绘图、等待和结果写盘。", ""]
+    for outcome, name in (("1", "成功"), ("0", "失败")):
+        selected = [row for row in rows if row["passed"] == outcome]
+        report += [f"## {name}样例阶段耗时", "",
+            "| 阶段 | 次数 | 累计 ms | 平均 ms | P95 ms | 最大 ms |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for stage in STAGES:
+            values = sorted(float(row[stage]) for row in selected if row.get(stage, "") != "")
+            if values:
+                total = sum(values)
+                report.append(f"| {STAGE_NAMES[stage]} | {len(values)} | {total:.3f} | {total/len(values):.3f} | {values[math.ceil(.95*len(values))-1]:.3f} | {values[-1]:.3f} |")
+            else:
+                report.append(f"| {STAGE_NAMES[stage]} | 0 | — | — | — | — |")
+        report.append("")
+    reasons = {}
     for row in rows:
-        groups.setdefault(row["group"], []).append(row)
-        groups.setdefault(row["group"] + "/" + row["backend"], []).append(row)
-    groups["ordinary_all"] = [r for r in rows if r["group"] in ("fixed", "random")]
-    summary, timing_rows, failure_rows = [], [], []
-    for name, subset in groups.items():
-        if not subset:
-            continue
-        passed = sum(row["passed"] == "1" for row in subset)
-        ordinary = [r for r in subset if r["group"] in ("fixed", "random")]
-        reached = sum(r["frontend_success"] == "1" for r in ordinary)
-        attempted = [r for r in ordinary if r["backend_attempted"] == "1"]
-        backend_pass = sum(r["passed"] == "1" for r in attempted)
-        summary.append(dict(group=name, count=len(subset), passed=passed, failed=len(subset)-passed,
-            pass_rate_pct=100*passed/len(subset), frontend_pass_rate_pct=100*reached/len(ordinary) if ordinary else "",
-            backend_attempted=len(attempted), backend_conditional_pass_rate_pct=100*backend_pass/len(attempted) if attempted else "",
-            backend_solve_success_rate_pct=100*sum(r["backend_success"] == "1" for r in attempted)/len(attempted) if attempted else ""))
-        reasons = {}
-        for row in subset:
-            if row["passed"] == "0":
-                key = (row["reason"], row["backend_failure"], row["iteration_limit_reached"], row["time_limit_reached"])
-                reasons[key] = reasons.get(key, 0) + 1
-        for key, count in sorted(reasons.items()):
-            failure_rows.append(dict(group=name, reason=key[0], backend_failure=key[1],
-                iteration_limit_reached=key[2], time_limit_reached=key[3], count=count))
-        for outcome in ("all", "passed", "failed"):
-            selected = subset if outcome == "all" else [r for r in subset if (r["passed"] == "1") == (outcome == "passed")]
-            for stage in STAGES:
-                values = sorted(float(r[stage]) for r in selected if r.get(stage, "") != "")
-                if not values:
-                    continue
-                timing_rows.append(dict(group=name, outcome=outcome, stage=stage, count=len(values),
-                    sum_ms=sum(values), mean_ms=sum(values)/len(values),
-                    p95_ms=values[math.ceil(.95*len(values))-1], max_ms=values[-1]))
-    def table(filename, records, fields):
-        with (directory / filename).open("w", newline="", encoding="utf-8") as stream:
-            out = csv.DictWriter(stream, fields)
-            out.writeheader()
-            out.writerows(records)
-    table("summary.csv", summary, ["group", "count", "passed", "failed", "pass_rate_pct", "frontend_pass_rate_pct", "backend_attempted", "backend_conditional_pass_rate_pct", "backend_solve_success_rate_pct"])
-    table("timings.csv", timing_rows, ["group", "outcome", "stage", "count", "sum_ms", "mean_ms", "p95_ms", "max_ms"])
-    table("failures.csv", failure_rows, ["group", "reason", "backend_failure", "iteration_limit_reached", "time_limit_reached", "count"])
-    with (directory / "paths.csv").open("w", newline="", encoding="utf-8") as paths, (directory / "corridors.csv").open("w", newline="", encoding="utf-8") as corridors:
-        pw, cw = csv.writer(paths), csv.writer(corridors)
-        pw.writerow(["case_id", "kind", "index", "x", "y"])
-        cw.writerow(["case_id", "index", "xmin", "ymin", "xmax", "ymax"])
-        for row in rows:
-            record_path = directory / "cases" / (row["case_id"] + ".json")
-            if not record_path.exists():
-                continue
-            record = read_json(record_path)
-            for kind in ("front", "path"):
-                for i, point in enumerate(record[kind]):
-                    pw.writerow([row["case_id"], kind, i, point["x"], point["y"]])
-            for i, box in enumerate(record["corridors"]):
-                cw.writerow([row["case_id"], i] + box)
-    report = ["# 测试报告", "", f"运行状态：{manifest['status']}；已完成 {len(rows)} 例；种子：{manifest.get('seed', 'unknown')}。",
-        f"进程执行及实时日志耗时：{manifest.get('execution_wall_seconds', 0):.3f} s；报告生成耗时见 manifest.json。", "",
-        "功能与单次总耗时单位均为 ms，排除读图、绘图、等待和写盘；整体通过率包含无路样例。",
-        "backend_conditional_pass_rate 是进入后端后的最终通过率；backend_solve_success_rate 是后端返回 success 的比例，均包含碰撞规则。",
-        "OSQP 1.x 状态 7/8 分别表示内部迭代上限/内部超时；其每轴 0.1 秒 setter 在当前依赖中有未修复兼容问题。",
-        "随机点取自由栅格中心；所有保存的路径采用内部 X右/Y下米制坐标。", "",
-        "| 测试组 | 数量 | 通过 | 失败 | 通过率 |", "| --- | ---: | ---: | ---: | ---: |"]
-    for row in summary:
-        report.append(f"| {row['group']} | {row['count']} | {row['passed']} | {row['failed']} | {row['pass_rate_pct']:.2f}% |")
-    report += ["", "各阶段耗时（包含成功与失败样例；未执行阶段不计入次数）：", "",
-        "| 测试组 | 阶段 | 次数 | 累计 ms | 平均 ms | P95 ms | 最大 ms |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
-    for row in timing_rows:
-        if row["outcome"] == "all" and "/" not in row["group"]:
-            report.append(f"| {row['group']} | {row['stage']} | {row['count']} | {row['sum_ms']:.3f} | {row['mean_ms']:.3f} | {row['p95_ms']:.3f} | {row['max_ms']:.3f} |")
-    report += ["", "失败原因（两个外层限制可同时达到）：", "", "| 测试组 | 原因 | 后端详情 | 轮数上限 | 时间上限 | 数量 |", "| --- | --- | --- | --- | --- | ---: |"]
-    for row in failure_rows:
-        if "/" not in row["group"]:
-            report.append(f"| {row['group']} | {row['reason']} | {row['backend_failure']} | {row['iteration_limit_reached']} | {row['time_limit_reached']} | {row['count']} |")
-    report += ["", "详细成功/失败耗时见 timings.csv；原始轨迹与记录见 cases/。", ""]
+        if row["passed"] == "0":
+            reason = FAILURE_NAMES.get(row["reason"].split(":", 1)[0], "其他失败")
+            reasons[reason] = reasons.get(reason, 0) + 1
+    report += ["", "## 失败原因", ""]
+    if reasons:
+        report += ["| 原因 | 数量 |", "| --- | ---: |"]
+        report += [f"| {reason} | {count} |" for reason, count in sorted(reasons.items())]
+    else:
+        report.append("无失败样例。" if rows else "尚无已完成样例。")
+    if manifest.get("report_error"):
+        report += ["", f"记录完整性错误：{manifest['report_error']}"]
+    record_location = "records.jsonl" if manifest.get("format_version", 1) == 2 else "cases/"
+    report += ["", f"逐例结果见 results.csv；原始轨迹与记录见 {record_location}。", ""]
+    if "slow_image_count" in manifest:
+        by_id = {int(row["case_id"]): row for row in rows}
+        images = [image for image in manifest.get("slow_images", []) if image["case_id"] in by_id]
+        if images:
+            grouped = manifest.get("image_selection_version", 1) == 2
+            for outcome, title in (("1", "最慢成功样例"), ("0", "最慢失败样例")) if grouped else ((None, "历史慢样例（成功和失败共同排名）"),):
+                selected_images = [image for image in images if outcome is None or by_id[image["case_id"]]["passed"] == outcome]
+                report += [f"{title}（有路径）：", ""]
+                for image in selected_images:
+                    state = "成功" if by_id[image["case_id"]]["passed"] == "1" else "失败"
+                    report.append(f"- [样例 {image['case_id']}]({image['path']})：{image['total_ms']:.3f} ms，{state}。")
+                if not selected_images:
+                    report.append("暂无可保存的路径图片。")
+                report.append("")
+            report += ["", "图片：绿线为前端路径，红线为优化轨迹；绿色起点，蓝色终点及走廊。", ""]
+        else:
+            report += ["慢样例图片保存已关闭。" if manifest["slow_image_count"] == 0 else "暂无可保存的路径图片。", ""]
+    if manifest.get("image_error"):
+        report += [f"图片保存错误：{manifest['image_error']}", ""]
     (directory / "summary.md").write_text("\n".join(report), encoding="utf-8")
     manifest["completed_cases"] = len(rows)
     return rows
 
 
 def replay(directory, inputs, cases):
+    records = read_records(directory, {case["id"] for case in cases})
     # Optional GUI dependency; automatic runs and reporting use the standard library only.
     import cv2
     import numpy as np
@@ -203,10 +312,7 @@ def replay(directory, inputs, cases):
         return round(x/resolution), round(y/resolution)
     try:
         for case in cases:
-            path = directory / "cases" / f"{case['id']}.json"
-            if not path.exists():
-                raise ValueError(f"Case {case['id']} has no saved result (run may be incomplete)")
-            record = read_json(path)
+            record = records[case["id"]]
             canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
             for box in record["corridors"]:
                 cv2.rectangle(canvas, point(box[0], box[1]), point(box[2], box[3]), (255, 0, 0), 1)
@@ -256,12 +362,13 @@ def parser():
     result.add_argument("--resolution", type=positive)
     result.add_argument("--count", type=nonnegative)
     result.add_argument("--seed", type=seed_value)
-    result.add_argument("--suite", choices=("existing", "random"))
+    result.add_argument("--suite", type=random_suite, choices=("random",), help="compatibility option; new pressure tests always use random")
     result.add_argument("--output-dir", type=Path)
+    result.add_argument("--slow-images", type=nonnegative, default=5, help="save up to N slowest cases with paths per outcome (default: 5 success + 5 failure; 0 disables)")
     mode = result.add_mutually_exclusive_group()
     mode.add_argument("--rerun", type=Path, help="rerun saved inputs; opens manual demo unless --headless")
     mode.add_argument("--replay", type=Path, help="view original saved paths without solving")
-    mode.add_argument("--summarize", type=Path, help="regenerate tables for an existing run")
+    mode.add_argument("--summarize", type=Path, help="regenerate the report for an existing run")
     result.add_argument("--headless", action="store_true", help="rerun without windows")
     result.add_argument("--case-id", type=positive_id)
     result.add_argument("--from-case", type=positive_id)
@@ -288,7 +395,7 @@ def main(argv=None):
         summarize(directory, manifest)
         write_json(directory / "manifest.json", manifest)
         print(directory / "summary.md")
-        return 0
+        return 2 if manifest["status"] == "incomplete" or manifest.get("image_error") else 0
     source = args.rerun or args.replay
     inputs, selected = None, None
     if source:
@@ -316,10 +423,10 @@ def main(argv=None):
         raise ValueError(f"Map missing: {map_path}")
     directory = (args.output_dir or ROOT / "benchmark-results" / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")).resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    started = time.perf_counter()
-    manifest = dict(schema_version=1, status="running", started_utc=datetime.now(timezone.utc).isoformat(),
+    manifest = dict(schema_version=1, format_version=2, status="running", started_utc=datetime.now(timezone.utc).isoformat(),
         executable=str(executable), executable_sha256=digest(executable), platform=platform.platform(),
-        python=sys.version, source_run=str(source) if source else None)
+        python=sys.version, source_run=str(source) if source else None, timing_version=2,
+        image_selection_version=2, slow_image_count=args.slow_images, slow_images=[])
     try:
         manifest["dynamic_libraries"] = subprocess.run(["ldd", str(executable)], capture_output=True, text=True, check=False).stdout
         manifest["compiler"] = subprocess.run(["c++", "--version"], capture_output=True, text=True, check=False).stdout.splitlines()[0]
@@ -329,16 +436,20 @@ def main(argv=None):
     shutil.copyfile(map_path, directory / "map.png")
     manifest.update(original_map=str(map_path), map_sha256=digest(directory / "map.png"))
     mode = "demo" if args.rerun and not args.headless else "batch"
-    command = [str(executable), "--mode", mode, "--map", str(directory / "map.png"), "--output", str(directory)]
+    command = [str(executable), "--mode", mode, "--map", str(directory / "map.png"), "--output", str(directory),
+               "--slow-images", str(args.slow_images)]
+    rerun_snapshot = None
     if inputs is not None:
         # Freeze exact generated inputs; seed remains stored and can be used for regeneration separately.
-        write_json(directory / "rerun-inputs.json", inputs)
-        command += ["--inputs", str(directory / "rerun-inputs.json"), "--case-id", ",".join(str(c["id"]) for c in selected)]
+        rerun_snapshot = tempfile.TemporaryDirectory(prefix="tdt-rerun-")
+        snapshot_path = Path(rerun_snapshot.name) / "inputs.json"
+        write_json(snapshot_path, inputs)
+        command += ["--inputs", str(snapshot_path), "--case-id", ",".join(str(c["id"]) for c in selected)]
         manifest["requested_case_ids"] = [c["id"] for c in selected]
         if manifest_source.get("executable_sha256") != manifest["executable_sha256"]:
             print("Note: executable differs from historical run; exact inputs are preserved, results may change.", flush=True)
     else:
-        command += ["--suite", args.suite or ("random" if args.map else "existing"), "--count", str(args.count if args.count is not None else 1000)]
+        command += ["--suite", "random", "--count", str(args.count if args.count is not None else 1000)]
         for name in ("seed", "resolution", "max_iterations", "time_limit", "max_speed", "max_acc"):
             value = getattr(args, name)
             if value is not None:
@@ -350,15 +461,11 @@ def main(argv=None):
     write_json(directory / "manifest.json", manifest)
     print(f"Results: {directory}", flush=True)
     process, code = None, 2
-    execution_start = time.perf_counter()
     try:
-        with (directory / "run.log").open("w", encoding="utf-8") as log:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-            for line in process.stdout:
-                log.write(line)
-                log.flush()
-                print(line, end="", flush=True)
-            code = process.wait()
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        for line in process.stdout:
+            print(line, end="", flush=True)
+        code = process.wait()
         manifest["returncode"] = code
         manifest["status"] = "complete" if code == 0 else "failed"
     except KeyboardInterrupt:
@@ -375,37 +482,56 @@ def main(argv=None):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-        manifest["execution_wall_seconds"] = time.perf_counter() - execution_start
+        if process is not None and process.stdout is not None:
+            process.stdout.close()
         completion = directory / "completion.json"
+        completion_loaded = False
         if completion.exists():
-            manifest["completion"] = read_json(completion)
-            if manifest["completion"]["stopped"]:
-                manifest["status"] = "stopped"
+            try:
+                manifest["completion"] = read_json(completion)
+                if not isinstance(manifest["completion"], dict) or any(type(manifest["completion"].get(field)) is not int
+                       for field in ("completed", "stopped", "exception")):
+                    raise ValueError("Invalid completion.json fields")
+                if manifest["completion"]["stopped"]:
+                    manifest["status"] = "stopped"
+                if manifest["completion"].get("image_error"):
+                    manifest["image_error"] = manifest["completion"]["image_error"]
+                    code = 2
+                completion_loaded = True
+            except (ValueError, OSError, KeyError) as error:
+                manifest["status"] = "incomplete"
+                manifest["completion_error"] = str(error)
+                code = 2
         if (directory / "inputs.json").exists():
             saved = read_json(directory / "inputs.json")
             manifest["inputs_sha256"] = digest(directory / "inputs.json")
-            expected = len(manifest.get("requested_case_ids", saved["cases"]))
+            expected_ids = set(manifest.get("requested_case_ids", [case["id"] for case in saved["cases"]]))
+            expected = len(expected_ids)
             manifest["expected_cases"] = expected
             completed_rows = read_rows(directory)
-            missing = [r["case_id"] for r in completed_rows if not (directory / "cases" / (r["case_id"]+".json")).is_file()]
-            if manifest["status"] == "complete" and (len(completed_rows) != expected or missing or not completion.exists()):
+            completed_ids = {int(row["case_id"]) for row in completed_rows}
+            if manifest["status"] == "complete" and (completed_ids != expected_ids or not completion_loaded
+                    or manifest["completion"]["completed"] != len(completed_rows)):
                 manifest["status"] = "incomplete"
                 code = 2
         elif manifest["status"] == "complete":
             manifest["status"] = "incomplete"
             code = 2
-        report_start = time.perf_counter()
         try:
-            rows = summarize(directory, manifest)
+            rows = summarize(directory, manifest, finalize_images=True)
+            if manifest.get("report_error") or manifest.get("image_error"):
+                code = 2
         except (ValueError, OSError, KeyError) as error:
             rows = read_rows(directory)
             manifest["status"] = "incomplete"
             manifest["report_error"] = str(error)
             code = 2
         finally:
-            manifest["report_wall_seconds"] = time.perf_counter() - report_start
-            manifest["wall_seconds"] = time.perf_counter() - started
             write_json(directory / "manifest.json", manifest)
+            if completion_loaded:
+                completion.unlink()
+            if rerun_snapshot is not None:
+                rerun_snapshot.cleanup()
     print(f"Report: {directory / 'summary.md'} ({len(rows)} completed, {manifest['status']})", flush=True)
     return code
 

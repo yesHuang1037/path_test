@@ -142,8 +142,14 @@ python3 scripts/run_benchmark.py
 python3 scripts/run_benchmark.py --map images/inside_map.png --resolution 0.05 --count 100
 ```
 
-C++ 执行算法并计时，Python 保存日志和汇总报告。每次运行自动保存时间种子、地图和输入，
+C++ 执行算法、计时并生成路径图片，Python 实时显示日志并汇总报告。每次运行自动保存时间种子、地图和输入，
 支持手动重跑任意历史样例或查看当次轨迹。原来的 `cd build && ./play` 保留手动演示。
+新压力测试只运行随机起终点，默认 1000 次就是 1000 例，不附加固定示例；旧混合测试仍可完整复现。
+报告显示测试概况、成功与失败各一张阶段耗时表及中文失败原因，不再重复测试组。单例总耗时扣除初始化，初始化仍单独记录。
+正常运行和重跑保留 6 个核心结果文件，以及成功、失败各最多 5 张最慢样例的路径图片；`map.png` 继续保存以便复现，
+不再保存 `run.log` 或进程、报告及整批耗时。统计集中在 `summary.md`，全部原始轨迹集中在 `records.jsonl`，
+图片分别保存在 `slowest/success/`、`slowest/failure/`，用 `--slow-images N` 调整每组数量，`0` 关闭。两组独立按单例总耗时排序，无路径样例跳过。
+不再生成逐例 JSON 目录和辅助 CSV；已有历史目录仍可读取。
 
 - [简明使用指南](doc/BenchmarkUsage.md)
 - [本次变更说明](doc/BenchmarkChanges.md)
