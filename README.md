@@ -1,12 +1,7 @@
-
-
-# TDT哨兵导航前后端
+# 哨兵导航前后端
 
 这是一个面向二维栅格地图的算法组件，组件提供前端路径搜索、动力学搜索和后端轨迹优化等基础模块，可以根据实际工程需要选择其中的一部分接入。
 
-## 效果展示
-
-https://github.com/user-attachments/assets/041856f4-c33e-4f42-a5ac-2c3a060bfb0f
 
 ## 组件内容
 
@@ -82,9 +77,6 @@ make -j4
 ./play
 ```
 
-运行结果：
-![](./images/example.png)
-
 其中：
 - 绿色折线为前端搜索后化简的路径。
 - 蓝色框为后端优化最终使用的走廊。
@@ -110,30 +102,27 @@ make -j4
 | 初速度 | 0.0m/s | 初速度默认值是不限制 |
 | 最终速度 | 0.0m/s | 最终速度默认值为0.0 |
 
-### 性能表现
 
-测试环境：
-- AMD 7735H @ 4.2GHz
-- Ubuntu 22.04
-- GCC 11.2.0
+## 单次路径规划与 ROS2 发布
 
-在RMUC2024地图上，使用以上运行参数测试1000次搜索的性能表现如下：
+新增独立 ROS2 Humble 包 `ros2/single_path_publisher`：从 YAML 读取地图和米制起终点，执行一次普通 A*、路径化简与 OSQPCorridor 优化，随后默认以 20 Hz 持续发布缓存结果。提供三阶段路径、地图、起终点、实际走廊和规划状态，支持 RViz 显示。
 
-| 算法 | 平均时间 | 最大时间 |
-| --- | --- | --- |
-| Astar | 7627.44 us | 21806 us |
-| Minimum Snap | 1255.42 us | 14493.1 us |
-| 生成代价地图 | 1604.13 us | 6870.61 us |
-| 化简路径 | 34.0191 us | 242.632 us |
+在仓库根目录构建、启动：
 
-在RMUC2026地图上，使用以上运行参数测试1000次搜索的性能表现如下：
+```bash
+bash scripts/build_single_path.sh
+source /opt/ros/humble/setup.bash
+source install-ros2/setup.bash
+ros2 launch single_path_publisher single_path.launch.py
+```
 
-| 算法 | 平均时间 | 最大时间 |
-| --- | --- | --- |
-| Astar | 5446.45 us | 14761.2 us |
-| Minimum Snap | 3901.7 us | 126698 us |
-| 生成代价地图 | 1588.52 us | 3613.08 us |
-| 化简路径 | 26.0119 us | 117.99 us |
+默认同时启动 RViz；无桌面运行时追加 `use_rviz:=false`。修改地图、起终点或参数后需重启，失败时仍发布实际返回的数据与明确状态。
+
+默认地图为 `images/inside_map_clear.png`，分辨率 `0.05 m/像素`，示例起终点分别为 `[8.0, 5.0]`、`[8.0, 10.0]`。
+
+构建脚本自动加载 ROS2 Humble，默认使用 4 个编译任务；产物和日志均保存在仓库内，构建与默认运行不依赖 `/tmp` 中已有文件。
+
+配置方法、话题和检查命令见 [单次路径发布使用指南](doc/SinglePathUsage.md)。
 
 ## 自动测试与历史复现
 
@@ -156,18 +145,12 @@ C++ 执行算法、计时并生成路径图片，Python 实时显示日志并汇
 
 ## 文档
 
+- [`doc/SinglePathUsage.md`](doc/SinglePathUsage.md)：单次规划与 ROS2 缓存发布的构建、配置和启动。
+- [`doc/SinglePathArchitecture.md`](doc/SinglePathArchitecture.md)：新功能模块边界与数据流。
 - [`doc/Astar.md`](doc/Astar.md)：Astar 和 Kinodynamic Astar 的原理与规划思路。
 - [`doc/MinimumSnap.md`](doc/MinimumSnap.md)：Minimum Snap 的数学建模、求解和碰撞处理。
 - [`doc/Usage.md`](doc/Usage.md)：使用文档。
 
-## 联系作者
-1. SnifferCaptain
-    - qq: 3586554865
-    - email: 3586554865@qq.com
-    - github: https://github.com/SnifferCaptain
-2. Nathongc
-    - qq: 738607264
-    - github: https://github.com/Nathongc
 
 ## Third-party
 
@@ -178,7 +161,3 @@ C++ 执行算法、计时并生成路径图片，Python 实时显示日志并汇
 | [Eigen](https://gitlab.com/libeigen/eigen) | A C++ template library for linear algebra | [Mozilla Public License Version 2.0](https://gitlab.com/libeigen/eigen/-/blob/master/LICENSE) |
 
 Eigen3 和 OpenCV 是外部依赖，许可证请以各自安装版本附带的许可证为准。
-
-## License
-
-使用 [MIT](LICENSE) 许可证，SnifferCaptain and Nathongc

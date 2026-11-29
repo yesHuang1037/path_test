@@ -1,0 +1,75 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 40; 40; 40
+    Fixed Frame: map
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Planning Map
+      Enabled: true
+      Alpha: 0.8
+      Topic:
+        Value: /map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/Path
+      Name: Astar Search
+      Enabled: true
+      Color: 255; 200; 40
+      Line Style: Lines
+      Line Width: 0.03
+      Topic:
+        Value: /search_path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/Path
+      Name: Simplified Path
+      Enabled: true
+      Color: 40; 255; 100
+      Line Style: Lines
+      Line Width: 0.03
+      Topic:
+        Value: /simplified_path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/Path
+      Name: Optimized Path
+      Enabled: true
+      Color: 255; 60; 90
+      Line Style: Lines
+      Line Width: 0.03
+      Topic:
+        Value: /optimized_path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Inputs Corridors Status
+      Enabled: true
+      Topic:
+        Value: /markers
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
+      Scale: 35
+      X: 14
+      Y: 7.5
+Window Geometry:
+  Width: 1280
+  Height: 800

@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.16)
+project(single_path_publisher)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(OpenCV REQUIRED)
+find_package(Eigen3 REQUIRED)
+find_package(yaml-cpp REQUIRED)
+find_package(osqp REQUIRED)
+find_package(OsqpEigen REQUIRED)
+get_filename_component(ALGORITHM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../src" ABSOLUTE)
+add_library(single_path_core STATIC
+  src/config.cpp src/planner.cpp
+  ${ALGORITHM_ROOT}/YAstar/yastar.cpp
+  ${ALGORITHM_ROOT}/MinimumSnapOsqp/minimumSnap.cpp
+  ${ALGORITHM_ROOT}/MinimumSnapOsqp/sfcSquare.cpp)
+target_include_directories(single_path_core PUBLIC include ${ALGORITHM_ROOT} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(single_path_core PUBLIC Eigen3::Eigen ${OpenCV_LIBS} OsqpEigen::OsqpEigen yaml-cpp)
+add_library(single_path_messages STATIC src/messages.cpp)
+target_link_libraries(single_path_messages PUBLIC single_path_core)
+ament_target_dependencies(single_path_messages PUBLIC nav_msgs geometry_msgs visualization_msgs diagnostic_msgs builtin_interfaces)
+add_executable(single_path_node src/node.cpp)
+target_link_libraries(single_path_node single_path_messages)
+ament_target_dependencies(single_path_node rclcpp ament_index_cpp)
+install(TARGETS single_path_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config launch rviz DESTINATION share/${PROJECT_NAME})
+install(FILES ../../images/inside_map_clear.png DESTINATION share/${PROJECT_NAME}/maps)
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(single_path_contracts test/contracts.cpp)
+  target_link_libraries(single_path_contracts single_path_messages)
+  target_compile_definitions(single_path_contracts PRIVATE PACKAGE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  ament_add_test(single_path_ros_integration COMMAND ${Python3_EXECUTABLE} -s -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/integration.py
+    --node $<TARGET_FILE:single_path_node>
+    --config ${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/config/single_path.yaml
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 90)
+endif()
+ament_package()

@@ -3,6 +3,9 @@
 .ref
 
 build
+/build-ros2/
+/install-ros2/
+/log/
 benchmark-results/
 tests/*
 3rd/*
@@ -12,3 +15,6 @@ tests/*
 ./marscode/*
 ./test/*
 ./tmp/*
+
+HANDOFF.md
+DEVELOPMENT_HANDOFF.md
